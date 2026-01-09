@@ -1,7 +1,7 @@
 use std::iter::Peekable;
 use std::str::Chars;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum Lexem {
     Number(f64),
     String(String),
@@ -37,7 +37,6 @@ pub fn lex(input: &str) -> Result<Vec<Lexem>, String> {
     let mut iter = input.chars().peekable();
 
     while let Some(curr) = iter.peek() {
-        dbg!(curr);
         match curr {
             curr if curr.is_whitespace() => {
                 iter.next();
@@ -72,6 +71,10 @@ pub fn lex(input: &str) -> Result<Vec<Lexem>, String> {
                 res.push(Lexem::PLUS);
                 iter.next();
             }
+            '/' => {
+                res.push(Lexem::SLASH);
+                iter.next();
+            }
             '"' | '\'' => {
                 iter.next();
                 res.push(read_string(&mut iter));
@@ -99,6 +102,8 @@ fn read_identifier(input: &mut Peekable<Chars<'_>>) -> Lexem {
         "where" => Lexem::Where,
         "group_by" => Lexem::GroupBy,
         "sum" | "max" | "min" | "avg" => Lexem::Fn(identifier),
+        "true" => Lexem::True,
+        "false" => Lexem::False,
         _ => to_number_or_col_name(identifier),
     }
 }
@@ -128,7 +133,6 @@ fn read_operator(input: &mut Peekable<Chars<'_>>) -> Result<Lexem, String> {
     while let Some(curr) = input.peek()
         && is_operator(*curr)
     {
-        dbg!(curr);
         string.push(input.next().unwrap());
     }
 
@@ -150,16 +154,47 @@ fn is_operator(c: char) -> bool {
     c == '=' || c == '!' || c == '>' || c == '<' || c == '&' || c == '|'
 }
 
+impl ToString for Lexem {
+    fn to_string(&self) -> String {
+        match self {
+            Lexem::Number(n) => n.to_string(),
+            Lexem::String(s) => format!("\"{s}\""),
+            Lexem::ColIdentifier(i) => i.to_string(),
+            Lexem::Take => "take".to_string(),
+            Lexem::Where => "where".to_string(),
+            Lexem::GroupBy => "group_by".to_string(),
+            Lexem::Fn(fn_name) => fn_name.to_string(),
+            Lexem::LPar => "(".to_string(),
+            Lexem::RPar => ")".to_string(),
+            Lexem::Comma => ",".to_string(),
+            Lexem::EOF => "EOF".to_string(),
+            Lexem::True => "true".to_string(),
+            Lexem::False => "false".to_string(),
+            Lexem::BANG => "!".to_string(),
+            Lexem::SLASH => "/".to_string(),
+            Lexem::STAR => "*".to_string(),
+            Lexem::MINUS => "-".to_string(),
+            Lexem::PLUS => "+".to_string(),
+            Lexem::GT => ">".to_string(),
+            Lexem::GTE => ">=".to_string(),
+            Lexem::LT => "<".to_string(),
+            Lexem::LTE => "<=".to_string(),
+            Lexem::EQ => "==".to_string(),
+            Lexem::NEQ => "!=".to_string(),
+            Lexem::AND => "&&".to_string(),
+            Lexem::OR => "||".to_string(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod lexer_test {
     use super::*;
 
     #[test]
     fn test_lexer() {
-        println!("start");
-        let res = lex(
-            "take sum(col),col2,col3 where !(col == '78' || col == 52) && col2 > 52 group_by col,col2",
-        );
-        print!("{:?}", res)
+        let _ = lex(
+            "take sum(col),col2,col3, 1+2+3 where !(col == '78' || col == 52) && col2 > 52 group_by col,col2",
+        ).unwrap();
     }
 }
