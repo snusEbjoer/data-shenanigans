@@ -1,9 +1,9 @@
-use itertools::Itertools;
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{HashMap, hash_map::Entry};
 
 use crate::interpreter::lexer::Lexem;
-use crate::interpreter::parser::Expression;
-use crate::parser::parser::{Columns, DataRows};
+use crate::interpreter::parser::{ExprParser, Expression};
+use crate::interpreter::query::QueryResult;
+use crate::parser::parser::{Columns, Parser};
 use crate::parser::types::Type;
 
 #[derive(Debug)]
@@ -14,66 +14,67 @@ pub enum ExecutionError {
     ExpectedSymbol(Lexem),
 }
 
-pub fn execute_expr<I: Iterator<Item = Vec<Type>>>(
-    data: DataRows<I>,
-    expr: Expression,
-) -> Result<Vec<Vec<Type>>, ExecutionError> {
-    let _identifiers = extract_identifiers(&expr);
-    let (cols, where_cond, group_by) = match expr {
-        Expression::Take {
-            cols,
-            where_cond,
-            group_by,
-        } => (cols, where_cond, group_by),
-        _ => return Err(ExecutionError::ExpectedSymbol(Lexem::Take)),
-    };
+pub struct Interpreter<P: Parser> {
+    parser: P,
+}
 
-    let res = data
-        .iter
-        .filter_map(|row| apply_filters(&row, &where_cond, &data.columns));
-
-    if let Some(group_by) = group_by {
-        let grouped_data = apply_group_by(res, &data.columns, group_by);
-        let query_res = take_grouped(grouped_data, &data.columns, cols.clone())?;
-        let col_names: Vec<String> = cols.iter().map(|e| e.to_string()).collect();
-
-        println!("{}", col_names.join(", "));
-        for q in query_res {
-            println!("{}", q.into_iter().join(", "));
-        }
-    } else {
-        let query_res = take(res, dbg!(cols.clone()), &data.columns)?;
-        let col_names: Vec<String> = cols.iter().map(|e| e.to_string()).collect();
-
-        println!("{}", col_names.join(", "));
-
-        for q in query_res.iter().take(10) {
-            println!("{}", q.into_iter().join(", "));
-        }
+impl<P: Parser> Interpreter<P> {
+    pub fn new(parser: P) -> Self {
+        Interpreter { parser }
     }
 
-    todo!()
+    pub fn execute_expr(&mut self, query: &str) -> Result<QueryResult, ExecutionError> {
+        let expr = ExprParser::new(query)
+            .map_err(|_| ExecutionError::UnexpectedSymbol(Lexem::EOF))?
+            .parse()
+            .map_err(|_| ExecutionError::UnexpectedSymbol(Lexem::EOF))?;
+
+        let _identifiers = extract_identifiers(&expr);
+        let (cols, where_cond, group_by) = match expr {
+            Expression::Take {
+                cols,
+                where_cond,
+                group_by,
+            } => (cols, where_cond, group_by),
+            _ => return Err(ExecutionError::ExpectedSymbol(Lexem::Take)),
+        };
+
+        let data = self
+            .parser
+            .parse()
+            .map_err(|_| ExecutionError::UnexpectedSymbol(Lexem::EOF))?;
+
+        let res = data
+            .iter
+            .filter_map(|row| apply_filters(row, &where_cond, &data.columns));
+
+        let col_names: Vec<String> = cols.iter().map(|e| e.to_string()).collect();
+
+        if let Some(group_by) = group_by {
+            let grouped_data = apply_group_by(res, &data.columns, group_by);
+            let query_res = take_grouped(grouped_data, &data.columns, cols.clone())?;
+
+            Ok(QueryResult::new(col_names, query_res))
+        } else {
+            let query_res = take(res, cols.clone(), &data.columns)?;
+            Ok(QueryResult::new(col_names, query_res))
+        }
+    }
 }
 
 fn apply_values_for_group(
     columns: &Columns,
-    row: &(Vec<Type>, HashMap<String, Vec<Type>>),
+    row: &(HashMap<String, Type>, HashMap<String, Vec<Type>>),
     expr: Expression,
 ) -> Result<Expression, ExecutionError> {
     match expr {
         Expression::Number(n) => Ok(Expression::Number(n)),
         Expression::String(s) => Ok(Expression::String(s)),
         Expression::Boolean(b) => Ok(Expression::Boolean(b)),
-        Expression::Identifier(s) => {
-            let idx = match columns.get(&s) {
-                Some(meta) => meta.idx,
-                None => return Err(ExecutionError::NoColumnNamed(s)),
-            };
-            match row.0.get(idx) {
-                Some(value) => Ok(value.to_expr()),
-                None => return Err(ExecutionError::NoColumnNamed(s)),
-            }
-        }
+        Expression::Identifier(s) => match row.0.get(&s) {
+            Some(value) => Ok(value.to_expr()),
+            None => return Err(ExecutionError::NoColumnNamed(s)),
+        },
         Expression::Binary { left, right, op } => Ok(Expression::Binary {
             left: Box::new(apply_values_for_group(columns, row, *left)?),
             right: Box::new(apply_values_for_group(columns, row, *right)?),
@@ -119,7 +120,7 @@ fn apply_values(
         Expression::String(s) => Ok(Expression::String(s)),
         Expression::Boolean(b) => Ok(Expression::Boolean(b)),
         Expression::Identifier(s) => {
-            let idx = match dbg!(columns.get(&s)) {
+            let idx = match columns.get(&s) {
                 Some(meta) => meta.idx,
                 None => return Err(ExecutionError::NoColumnNamed(s)),
             };
@@ -223,17 +224,20 @@ fn execute(expr: Expression) -> Result<Expression, ExecutionError> {
             }
             (
                 operator,
-                Expression::Binary { .. } | Expression::Unary { .. } | Expression::Number(_),
-                Expression::Binary { .. } | Expression::Unary { .. } | Expression::Number(_),
+                Expression::Binary { .. }
+                | Expression::Unary { .. }
+                | Expression::Fn { .. }
+                | Expression::Number(_),
+                Expression::Binary { .. }
+                | Expression::Unary { .. }
+                | Expression::Fn { .. }
+                | Expression::Number(_),
             ) => execute(Expression::Binary {
                 left: Box::new(execute(*left.clone())?),
                 right: Box::new(execute(*right.clone())?),
                 op: operator,
             }),
-            (operator, _, _) => {
-                println!("{:?}", "HERE");
-                Err(ExecutionError::UnexpectedSymbol(operator))
-            }
+            (operator, _, _) => Err(ExecutionError::UnexpectedSymbol(operator)),
         },
         Expression::Unary { op, right } => match (op.clone(), *right) {
             (Lexem::BANG, Expression::Boolean(x)) => Ok(Expression::Boolean(!x)),
@@ -248,7 +252,7 @@ fn execute(expr: Expression) -> Result<Expression, ExecutionError> {
         } => match name.as_str() {
             "sum" => Ok(Expression::Number(
                 values
-                    .iter()
+                    .into_iter()
                     .map(|v| match v {
                         Expression::Number(n) => n,
                         _ => todo!(),
@@ -261,7 +265,7 @@ fn execute(expr: Expression) -> Result<Expression, ExecutionError> {
 }
 
 fn extract_identifiers(expr: &Expression) -> Vec<String> {
-    let mut identifiers: HashSet<String> = HashSet::new();
+    let mut identifiers: Vec<String> = Vec::new();
 
     match expr {
         Expression::Number(_) | Expression::String(_) | Expression::Boolean(_) => (),
@@ -287,7 +291,7 @@ fn extract_identifiers(expr: &Expression) -> Vec<String> {
             identifiers.extend(cols.iter().flat_map(|e| extract_identifiers(e)));
         }
         Expression::Identifier(i) => {
-            identifiers.insert(i.to_string());
+            identifiers.push(i.to_string());
         }
     }
 
@@ -295,12 +299,12 @@ fn extract_identifiers(expr: &Expression) -> Vec<String> {
 }
 
 fn apply_filters(
-    row: &Vec<Type>,
+    row: Vec<Type>,
     where_cond: &Option<Box<Expression>>,
     columns: &Columns,
 ) -> Option<Vec<Type>> {
     if let Some(where_cond) = where_cond {
-        if let Ok(expr) = apply_values(columns, row, *where_cond.clone()) {
+        if let Ok(expr) = apply_values(columns, &row, *where_cond.clone()) {
             if let Ok(expr) = execute(expr) {
                 match expr {
                     Expression::Boolean(b) => {
@@ -314,15 +318,16 @@ fn apply_filters(
         }
     };
 
-    Some(row.clone())
+    Some(row)
 }
 
 fn apply_group_by<I: Iterator<Item = Vec<Type>>>(
     data: I,
     columns: &Columns,
     group_by: Vec<Expression>,
-) -> HashMap<String, (Vec<Type>, HashMap<String, Vec<Type>>)> {
-    let mut res: HashMap<String, (Vec<Type>, HashMap<String, Vec<Type>>)> = HashMap::new();
+) -> HashMap<String, (HashMap<String, Type>, HashMap<String, Vec<Type>>)> {
+    let mut res: HashMap<String, (HashMap<String, Type>, HashMap<String, Vec<Type>>)> =
+        HashMap::new();
     let col_names: Vec<String> = group_by
         .iter()
         .map(|e| match e {
@@ -344,16 +349,16 @@ fn apply_group_by<I: Iterator<Item = Vec<Type>>>(
 
     for row in data {
         let mut key: String = String::new();
-        let mut in_group_by: Vec<Type> = Vec::new();
+        let mut in_group_by: HashMap<String, Type> = HashMap::new();
         let mut rest: HashMap<String, Vec<Type>> = HashMap::new();
 
         for (i, v) in row.into_iter().enumerate() {
+            let col_name = idx_to_name.get(&i).unwrap().to_string();
             if col_indexes.iter().any(|idx| *idx == i) {
                 key += &v.to_string();
-                in_group_by.push(v);
+                in_group_by.insert(col_name, v);
             } else {
-                let col_name = idx_to_name.get(&i).unwrap();
-                rest.entry(col_name.clone()).or_insert(Vec::new()).push(v);
+                rest.entry(col_name).or_insert(Vec::new()).push(v);
             }
         }
 
@@ -374,7 +379,7 @@ fn apply_group_by<I: Iterator<Item = Vec<Type>>>(
 }
 
 fn take_grouped(
-    data: HashMap<String, (Vec<Type>, HashMap<String, Vec<Type>>)>,
+    data: HashMap<String, (HashMap<String, Type>, HashMap<String, Vec<Type>>)>,
     columns: &Columns,
     cols: Vec<Expression>,
 ) -> Result<Vec<Vec<String>>, ExecutionError> {
@@ -383,7 +388,7 @@ fn take_grouped(
     for (_, row) in data {
         exprs.push(
             cols.iter()
-                .flat_map(|e| apply_values_for_group(columns, &row, e.clone()))
+                .map(|e| apply_values_for_group(columns, &row, e.clone()).unwrap())
                 .collect(),
         );
     }
@@ -400,6 +405,27 @@ fn take<I: Iterator<Item = Vec<Type>>>(
     cols: Vec<Expression>,
     columns: &Columns,
 ) -> Result<Vec<Vec<String>>, ExecutionError> {
+    if cols.iter().all(|e| match e {
+        Expression::Fn { .. } => true,
+        _ => false,
+    }) {
+        let mut res_cols = cols.clone();
+        for row in data {
+            res_cols = res_cols
+                .into_iter()
+                .map(|e| apply_values(columns, &row, e).unwrap())
+                .collect();
+        }
+
+        return Ok(vec![
+            res_cols
+                .into_iter()
+                .map(|e| execute(e.clone()).unwrap())
+                .map(|e| e.to_string())
+                .collect(),
+        ]);
+    }
+
     let mut exprs: Vec<Vec<Expression>> = Vec::new();
 
     for row in data {

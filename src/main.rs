@@ -1,16 +1,27 @@
 pub mod interpreter;
 pub mod parser;
 
-use crate::interpreter::interpreter::execute_expr;
-use crate::interpreter::lexer::lex;
-use crate::interpreter::parser::Parser;
+use crate::interpreter::interpreter::Interpreter;
 use crate::parser::csv::CSVParser;
-use crate::parser::parser::Parser as Parser2;
+
+use clap::Parser;
+
+#[derive(Parser, Debug)]
+#[command(version, about, long_about = None)]
+struct Args {
+    #[arg(short, long)]
+    filename: String,
+
+    #[arg(short, long)]
+    query: String,
+}
 
 fn main() {
-    let lexems = dbg!(lex("take Name, City"));
-    let expr = dbg!(Parser::new(lexems.unwrap()).parse().unwrap());
-    let mut parser = CSVParser::new("./../example.csv".to_string()).unwrap();
-    let parsed = parser.parse().unwrap();
-    execute_expr(parsed, expr).unwrap();
+    let args = Args::parse();
+    let csv_parser = CSVParser::new(&args.filename).unwrap();
+    let query_result = Interpreter::new(csv_parser)
+        .execute_expr(&args.query)
+        .unwrap();
+
+    println!("{}", query_result);
 }

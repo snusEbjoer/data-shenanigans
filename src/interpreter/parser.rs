@@ -1,4 +1,4 @@
-use crate::interpreter::lexer::Lexem;
+use crate::interpreter::lexer::{Lexem, lex};
 
 #[derive(Debug)]
 pub enum ParsingError {
@@ -35,14 +35,15 @@ pub enum Expression {
     },
 }
 
-pub struct Parser {
+pub struct ExprParser {
     input: Vec<Lexem>,
     pos: usize,
 }
 
-impl Parser {
-    pub fn new(input: Vec<Lexem>) -> Self {
-        Parser { input, pos: 0 }
+impl ExprParser {
+    pub fn new(input: &str) -> Result<Self, ParsingError> {
+        let input: Vec<Lexem> = lex(input).map_err(|_| ParsingError::InvalidSyntax)?;
+        Ok(ExprParser { input, pos: 0 })
     }
 
     pub fn parse(&mut self) -> Result<Expression, ParsingError> {
@@ -333,7 +334,9 @@ mod lexer_test {
 
         println!("{:?}", res);
 
-        let mut parser = Parser::new(res);
+        let mut parser = ExprParser::new(
+            "take sum(col),col2,col3, 1+1+2 where (col == '78' || col == 52) && col2 > 52 group_by col,col2",
+        ).unwrap();
         let parsed = parser.parse();
 
         println!("{:?}", parsed);
