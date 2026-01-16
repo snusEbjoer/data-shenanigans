@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use csv::StringRecord;
+use csv::ByteRecord;
 
 use crate::parser::types::Type;
 
@@ -14,7 +14,7 @@ pub type Columns = HashMap<String, ColumnMeta>;
 
 pub struct DataRows<I>
 where
-    I: Iterator<Item = StringRecord> + Send,
+    I: Iterator<Item = ByteRecord> + Send,
 {
     pub columns: Columns,
     pub iter: I,
@@ -32,9 +32,7 @@ pub enum ParsingError {
 }
 
 pub trait Parser {
-    fn parse(
-        &mut self,
-    ) -> Result<DataRows<impl Iterator<Item = StringRecord> + Send>, ParsingError>;
+    fn parse(&mut self) -> Result<DataRows<impl Iterator<Item = ByteRecord> + Send>, ParsingError>;
 }
 
 impl ColumnMeta {
@@ -43,7 +41,7 @@ impl ColumnMeta {
     }
 }
 
-impl<I: Iterator<Item = StringRecord> + Send> DataRows<I> {
+impl<I: Iterator<Item = ByteRecord> + Send> DataRows<I> {
     pub fn new(columns: Columns, iter: I) -> DataRows<I> {
         DataRows {
             columns: columns,

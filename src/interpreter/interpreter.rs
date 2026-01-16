@@ -6,7 +6,8 @@ use crate::interpreter::query::QueryResult;
 use crate::parser::parser::{Columns, Parser};
 use crate::parser::types::Type;
 
-use csv::StringRecord;
+use csv::{ByteRecord, StringRecord};
+use itertools::Itertools;
 use rayon::prelude::*;
 
 #[derive(Debug)]
@@ -40,7 +41,7 @@ impl<P: Parser> Interpreter<P> {
             .parse()
             .map_err(|_| ExecutionError::UnexpectedSymbol(Lexem::EOF))?;
 
-        let _identifiers = extract_identifiers(&expr);
+        let identifiers = extract_identifiers(&expr);
 
         let (cols, where_cond, group_by) = match expr {
             Expression::Take {
@@ -56,24 +57,48 @@ impl<P: Parser> Interpreter<P> {
             .parse()
             .map_err(|_| ExecutionError::UnexpectedSymbol(Lexem::EOF))?;
 
+        let used_idxses = identifiers
+            .iter()
+            .filter_map(|i| match data.columns.get(i) {
+                Some(meta) => Some(meta.idx),
+                None => None,
+            })
+            .sorted()
+            .collect::<Vec<usize>>();
+
         let res = data
             .iter
             .par_bridge()
-            .filter_map(|row| apply_filters(row, &where_cond, &data.columns));
+            .filter_map(|row| apply_filters(row, &where_cond, &data.columns, &used_idxses));
+
+        let used_columns: Columns = used_idxses
+            .iter()
+            .enumerate()
+            .filter_map(|(new_idx, i)| {
+                let (key, value) = match data.columns.iter().find(|(_, v)| v.idx == *i) {
+                    Some(v) => v,
+                    None => return None,
+                };
+                let mut new_val = value.clone();
+                new_val.idx = new_idx;
+
+                Some((key.clone(), new_val))
+            })
+            .collect();
 
         let col_names: Vec<String> = cols.iter().map(|e| e.to_string()).collect();
 
         if let Some(group_by) = group_by {
             let grouped_data =
-                measure_time(|| apply_group_by(res, &data.columns, group_by), "group_by");
+                measure_time(|| apply_group_by(res, &used_columns, group_by), "group_by");
             let query_res = measure_time(
-                || take_grouped(grouped_data, &data.columns, cols.clone()),
+                || take_grouped(grouped_data, &used_columns, cols.clone()),
                 "take_grouped",
             )?;
 
             Ok(QueryResult::new(col_names, query_res))
         } else {
-            let query_res = measure_time(|| take(res, cols.clone(), &data.columns), "take")?;
+            let query_res = measure_time(|| take(res, cols.clone(), &used_columns), "take")?;
             Ok(QueryResult::new(col_names, query_res))
         }
     }
@@ -300,25 +325,41 @@ fn extract_identifiers(expr: &Expression) -> Vec<String> {
         }
         Expression::Take {
             cols,
-            where_cond: _,
-            group_by: _,
+            where_cond,
+            group_by,
         } => {
             identifiers.extend(cols.iter().flat_map(|e| extract_identifiers(e)));
+            identifiers.extend(
+                group_by
+                    .iter()
+                    .flat_map(|e| e.iter().flat_map(|e| extract_identifiers(e))),
+            );
+            if let Some(where_cond) = where_cond {
+                identifiers.extend(extract_identifiers(where_cond));
+            }
         }
         Expression::Identifier(i) => {
             identifiers.push(i.to_string());
         }
     }
 
-    return identifiers.iter().map(|v| v.to_string()).collect();
+    return identifiers.iter().map(|v| v.to_string()).unique().collect();
 }
 
 fn apply_filters(
-    row: StringRecord,
+    row: ByteRecord,
     where_cond: &Option<Box<Expression>>,
     columns: &Columns,
+    used_idxses: &Vec<usize>,
 ) -> Option<Vec<Type>> {
-    let type_row = row.into_iter().map(|v| Type::new(&v)).collect();
+    let type_row = StringRecord::from_byte_record_lossy(row)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, v)| match used_idxses.contains(&i) {
+            true => Some(Type::new(v)),
+            false => None,
+        })
+        .collect();
 
     if let Some(where_cond) = where_cond {
         if let Ok(expr) = apply_values(columns, &type_row, *where_cond.clone()) {

@@ -1,6 +1,6 @@
 use crate::parser::parser::{ColumnMeta, Columns, DataRows, Parser, ParsingError};
 use crate::parser::types::Type;
-use csv::{Reader, StringRecord, StringRecordsIter};
+use csv::{ByteRecord, ByteRecordsIter, Reader};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -13,7 +13,7 @@ pub struct CSVParser {
 }
 
 pub struct CSVData<'a> {
-    reader: StringRecordsIter<'a, BufReader<File>>,
+    reader: ByteRecordsIter<'a, BufReader<File>>,
 }
 
 impl CSVParser {
@@ -74,20 +74,23 @@ impl CSVParser {
 }
 
 impl Parser for CSVParser {
-    fn parse(&mut self) -> Result<DataRows<impl Iterator<Item = StringRecord>>, ParsingError> {
+    fn parse(&mut self) -> Result<DataRows<impl Iterator<Item = ByteRecord>>, ParsingError> {
         let columns = self.get_columns()?;
-        Ok(DataRows::new(columns, CSVData::new(self.reader.records())))
+        Ok(DataRows::new(
+            columns,
+            CSVData::new(self.reader.byte_records()),
+        ))
     }
 }
 
 impl<'a> CSVData<'a> {
-    pub fn new(reader: StringRecordsIter<'a, BufReader<File>>) -> CSVData<'a> {
+    pub fn new(reader: ByteRecordsIter<'a, BufReader<File>>) -> CSVData<'a> {
         CSVData { reader }
     }
 }
 
 impl<'a> Iterator for CSVData<'a> {
-    type Item = StringRecord;
+    type Item = ByteRecord;
 
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(row) = self.reader.next() {

@@ -26,6 +26,6 @@ fn main() {
 
     println!("{}", query_result);
 
-    let end = start.elapsed().as_millis();
-    println!("time: {}:{}", end / 1000, end % 1000);
+    let end = start.elapsed();
+    println!("time: {}:{}", end.as_secs(), end.as_millis() % 1000);
 }
