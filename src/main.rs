@@ -17,6 +17,7 @@ struct Args {
 }
 
 fn main() {
+    let start = std::time::Instant::now();
     let args = Args::parse();
     let csv_parser = CSVParser::new(&args.filename).unwrap();
     let query_result = Interpreter::new(csv_parser)
@@ -24,4 +25,7 @@ fn main() {
         .unwrap();
 
     println!("{}", query_result);
+
+    let end = start.elapsed().as_millis();
+    println!("time: {}:{}", end / 1000, end % 1000);
 }

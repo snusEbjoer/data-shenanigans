@@ -1,6 +1,6 @@
 use crate::parser::parser::{ColumnMeta, Columns, DataRows, Parser, ParsingError};
 use crate::parser::types::Type;
-use csv::{Reader, StringRecordsIter};
+use csv::{Reader, StringRecord, StringRecordsIter};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -74,7 +74,7 @@ impl CSVParser {
 }
 
 impl Parser for CSVParser {
-    fn parse(&mut self) -> Result<DataRows<impl Iterator<Item = Vec<Type>>>, ParsingError> {
+    fn parse(&mut self) -> Result<DataRows<impl Iterator<Item = StringRecord>>, ParsingError> {
         let columns = self.get_columns()?;
         Ok(DataRows::new(columns, CSVData::new(self.reader.records())))
     }
@@ -87,12 +87,12 @@ impl<'a> CSVData<'a> {
 }
 
 impl<'a> Iterator for CSVData<'a> {
-    type Item = Vec<Type>;
+    type Item = StringRecord;
 
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(row) = self.reader.next() {
             return match row {
-                Ok(r) => Some(r.into_iter().map(|s| Type::new(s)).collect::<Vec<Type>>()),
+                Ok(r) => Some(r),
                 Err(_) => None,
             };
         }

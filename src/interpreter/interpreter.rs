@@ -6,6 +6,9 @@ use crate::interpreter::query::QueryResult;
 use crate::parser::parser::{Columns, Parser};
 use crate::parser::types::Type;
 
+use csv::StringRecord;
+use rayon::prelude::*;
+
 #[derive(Debug)]
 pub enum ExecutionError {
     NoColumnNamed(String),
@@ -16,6 +19,14 @@ pub enum ExecutionError {
 
 pub struct Interpreter<P: Parser> {
     parser: P,
+}
+
+fn measure_time<T>(f: impl FnOnce() -> T, name: &str) -> T {
+    let start = std::time::Instant::now();
+    let res = f();
+    let end = start.elapsed().as_millis();
+    println!("Execution time of {}: {}:{}", name, end / 1000, end % 1000);
+    res
 }
 
 impl<P: Parser> Interpreter<P> {
@@ -30,6 +41,7 @@ impl<P: Parser> Interpreter<P> {
             .map_err(|_| ExecutionError::UnexpectedSymbol(Lexem::EOF))?;
 
         let _identifiers = extract_identifiers(&expr);
+
         let (cols, where_cond, group_by) = match expr {
             Expression::Take {
                 cols,
@@ -46,17 +58,22 @@ impl<P: Parser> Interpreter<P> {
 
         let res = data
             .iter
+            .par_bridge()
             .filter_map(|row| apply_filters(row, &where_cond, &data.columns));
 
         let col_names: Vec<String> = cols.iter().map(|e| e.to_string()).collect();
 
         if let Some(group_by) = group_by {
-            let grouped_data = apply_group_by(res, &data.columns, group_by);
-            let query_res = take_grouped(grouped_data, &data.columns, cols.clone())?;
+            let grouped_data =
+                measure_time(|| apply_group_by(res, &data.columns, group_by), "group_by");
+            let query_res = measure_time(
+                || take_grouped(grouped_data, &data.columns, cols.clone()),
+                "take_grouped",
+            )?;
 
             Ok(QueryResult::new(col_names, query_res))
         } else {
-            let query_res = take(res, cols.clone(), &data.columns)?;
+            let query_res = measure_time(|| take(res, cols.clone(), &data.columns), "take")?;
             Ok(QueryResult::new(col_names, query_res))
         }
     }
@@ -96,13 +113,11 @@ fn apply_values_for_group(
                     _ => return Err(ExecutionError::BadFnArg),
                 };
 
-                let mut new_values = match row.1.get(col_name) {
-                    Some(v) => v.into_iter().map(|v| v.to_expr()),
+                match row.1.get(col_name) {
+                    Some(v) => v.into_iter().for_each(|v| values.push(v.to_expr())),
                     None => return Err(ExecutionError::NoColumnNamed(col_name.to_string())),
-                }
-                .collect::<Vec<Expression>>();
+                };
 
-                values.append(&mut new_values);
                 Ok(Expression::Fn { name, args, values })
             }
             _ => todo!(),
@@ -252,7 +267,7 @@ fn execute(expr: Expression) -> Result<Expression, ExecutionError> {
         } => match name.as_str() {
             "sum" => Ok(Expression::Number(
                 values
-                    .into_iter()
+                    .into_par_iter()
                     .map(|v| match v {
                         Expression::Number(n) => n,
                         _ => todo!(),
@@ -299,12 +314,14 @@ fn extract_identifiers(expr: &Expression) -> Vec<String> {
 }
 
 fn apply_filters(
-    row: Vec<Type>,
+    row: StringRecord,
     where_cond: &Option<Box<Expression>>,
     columns: &Columns,
 ) -> Option<Vec<Type>> {
+    let type_row = row.into_iter().map(|v| Type::new(&v)).collect();
+
     if let Some(where_cond) = where_cond {
-        if let Ok(expr) = apply_values(columns, &row, *where_cond.clone()) {
+        if let Ok(expr) = apply_values(columns, &type_row, *where_cond.clone()) {
             if let Ok(expr) = execute(expr) {
                 match expr {
                     Expression::Boolean(b) => {
@@ -318,16 +335,15 @@ fn apply_filters(
         }
     };
 
-    Some(row)
+    Some(type_row)
 }
 
-fn apply_group_by<I: Iterator<Item = Vec<Type>>>(
+fn apply_group_by<I: ParallelIterator<Item = Vec<Type>> + Send>(
     data: I,
     columns: &Columns,
     group_by: Vec<Expression>,
 ) -> HashMap<String, (HashMap<String, Type>, HashMap<String, Vec<Type>>)> {
-    let mut res: HashMap<String, (HashMap<String, Type>, HashMap<String, Vec<Type>>)> =
-        HashMap::new();
+    let res: HashMap<String, (HashMap<String, Type>, HashMap<String, Vec<Type>>)> = HashMap::new();
     let col_names: Vec<String> = group_by
         .iter()
         .map(|e| match e {
@@ -347,35 +363,59 @@ fn apply_group_by<I: Iterator<Item = Vec<Type>>>(
     let idx_to_name: HashMap<usize, String> =
         columns.iter().map(|(k, v)| (v.idx, k.clone())).collect();
 
-    for row in data {
-        let mut key: String = String::new();
-        let mut in_group_by: HashMap<String, Type> = HashMap::new();
-        let mut rest: HashMap<String, Vec<Type>> = HashMap::new();
+    data.fold(
+        || res.clone(),
+        |mut acc, row| {
+            let mut key: String = String::new();
+            let mut in_group_by: HashMap<String, Type> = HashMap::new();
+            let mut rest: HashMap<String, Vec<Type>> = HashMap::new();
 
-        for (i, v) in row.into_iter().enumerate() {
-            let col_name = idx_to_name.get(&i).unwrap().to_string();
-            if col_indexes.iter().any(|idx| *idx == i) {
-                key += &v.to_string();
-                in_group_by.insert(col_name, v);
-            } else {
-                rest.entry(col_name).or_insert(Vec::new()).push(v);
-            }
-        }
-
-        match res.entry(key.clone()) {
-            Entry::Occupied(mut entry) => {
-                let (_, xs) = entry.get_mut();
-                for (k, mut v) in rest.drain() {
-                    xs.entry(k).or_insert(Vec::new()).append(&mut v);
+            for (i, v) in row.into_iter().enumerate() {
+                let col_name = idx_to_name.get(&i).unwrap().to_string();
+                if col_indexes.iter().any(|idx| *idx == i) {
+                    key += &v.to_string();
+                    in_group_by.insert(col_name, v);
+                } else {
+                    rest.entry(col_name).or_insert(Vec::new()).push(v);
                 }
             }
-            Entry::Vacant(_) => {
-                res.insert(key, (in_group_by, rest));
-            }
-        }
-    }
 
-    res
+            match acc.entry(key.clone()) {
+                Entry::Occupied(mut entry) => {
+                    let (_, xs) = entry.get_mut();
+                    for (k, mut v) in rest.drain() {
+                        xs.entry(k).or_insert(Vec::new()).append(&mut v);
+                    }
+                }
+                Entry::Vacant(_) => {
+                    acc.insert(key, (in_group_by, rest));
+                }
+            }
+
+            acc
+        },
+    )
+    .reduce(
+        || HashMap::new(),
+        |m1, mut m2| {
+            m2.drain()
+                .fold(m1, |mut acc, (k, (in_group_by, mut rest))| {
+                    match acc.entry(k.clone()) {
+                        Entry::Occupied(mut entry) => {
+                            let (_, xs) = entry.get_mut();
+                            for (k, mut v) in rest.drain() {
+                                xs.entry(k).or_insert(Vec::new()).append(&mut v);
+                            }
+                        }
+                        Entry::Vacant(_) => {
+                            acc.insert(k, (in_group_by, rest));
+                        }
+                    }
+
+                    acc
+                })
+        },
+    )
 }
 
 fn take_grouped(
@@ -383,24 +423,25 @@ fn take_grouped(
     columns: &Columns,
     cols: Vec<Expression>,
 ) -> Result<Vec<Vec<String>>, ExecutionError> {
-    let mut exprs: Vec<Vec<Expression>> = Vec::new();
+    let exprs: Vec<Vec<String>> = data
+        .into_par_iter()
+        .map(|(_, row)| {
+            cols.clone()
+                .into_iter()
+                .map(|e| apply_values_for_group(columns, &row, e).unwrap())
+                .collect::<Vec<Expression>>()
+        })
+        .map(|e| {
+            e.into_iter()
+                .map(|e| execute(e).unwrap().to_string())
+                .collect()
+        })
+        .collect();
 
-    for (_, row) in data {
-        exprs.push(
-            cols.iter()
-                .map(|e| apply_values_for_group(columns, &row, e.clone()).unwrap())
-                .collect(),
-        );
-    }
-
-    Ok(exprs
-        .into_iter()
-        .map(|e| e.into_iter().map(|e| execute(e).unwrap()))
-        .map(|e| e.into_iter().map(|e| e.to_string()).collect())
-        .collect())
+    Ok(exprs)
 }
 
-fn take<I: Iterator<Item = Vec<Type>>>(
+fn take<I: ParallelIterator<Item = Vec<Type>> + Send>(
     data: I,
     cols: Vec<Expression>,
     columns: &Columns,
@@ -409,36 +450,34 @@ fn take<I: Iterator<Item = Vec<Type>>>(
         Expression::Fn { .. } => true,
         _ => false,
     }) {
-        let mut res_cols = cols.clone();
-        for row in data {
-            res_cols = res_cols
-                .into_iter()
-                .map(|e| apply_values(columns, &row, e).unwrap())
-                .collect();
-        }
+        let res_cols = data
+            .fold(
+                || cols.clone(),
+                |acc, row| {
+                    acc.into_iter()
+                        .map(|e| apply_values(columns, &row, e).unwrap())
+                        .collect()
+                },
+            )
+            .map(|e| {
+                e.into_iter()
+                    .map(|e| execute(e).unwrap().to_string())
+                    .collect()
+            })
+            .collect::<Vec<String>>();
 
-        return Ok(vec![
-            res_cols
-                .into_iter()
-                .map(|e| execute(e.clone()).unwrap())
-                .map(|e| e.to_string())
-                .collect(),
-        ]);
+        return Ok(vec![res_cols]);
     }
 
-    let mut exprs: Vec<Vec<Expression>> = Vec::new();
+    let exprs = data.map(|row| {
+        cols.iter()
+            .map(|e| {
+                execute(apply_values(columns, &row, e.clone()).unwrap())
+                    .unwrap()
+                    .to_string()
+            })
+            .collect::<Vec<String>>()
+    });
 
-    for row in data {
-        exprs.push(
-            cols.iter()
-                .map(|e| apply_values(columns, &row, e.clone()).unwrap())
-                .collect(),
-        );
-    }
-
-    Ok(exprs
-        .into_iter()
-        .map(|e| e.into_iter().map(|e| execute(e).unwrap()))
-        .map(|e| e.into_iter().map(|e| e.to_string()).collect())
-        .collect())
+    Ok(exprs.collect())
 }
